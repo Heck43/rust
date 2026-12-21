@@ -5,9 +5,15 @@ use std::{
 
 use exports::sunbird::plugin::ui_handler::Event;
 use image::{
-   ImageFormat,
+   ExtendedColorType,
+   ImageEncoder,
    Rgba,
    RgbaImage,
+   codecs::png::{
+      CompressionType,
+      FilterType as PngFilterType,
+      PngEncoder,
+   },
    imageops::FilterType,
 };
 use sunbird::plugin::{
@@ -161,12 +167,13 @@ fn render_sticker_png(
       let crop_x = (src_w - crop_w) / 2;
       let crop_y = (src_h - crop_h) / 2;
       let cropped = image::imageops::crop_imm(&rgba, crop_x, crop_y, crop_w, crop_h).to_image();
-      image::imageops::resize(&cropped, STICKER_SIZE, STICKER_SIZE, FilterType::Lanczos3)
+      // Triangle is ~10x faster than Lanczos3 in WASM and looks crisp at 160x160.
+      image::imageops::resize(&cropped, STICKER_SIZE, STICKER_SIZE, FilterType::Triangle)
    } else {
       let scale = (STICKER_SIZE as f32 / src_w as f32).min(STICKER_SIZE as f32 / src_h as f32);
       let draw_w = ((src_w as f32 * scale).round() as u32).max(1);
       let draw_h = ((src_h as f32 * scale).round() as u32).max(1);
-      image::imageops::resize(&rgba, draw_w, draw_h, FilterType::Lanczos3)
+      image::imageops::resize(&rgba, draw_w, draw_h, FilterType::Triangle)
    };
 
    let (dw, dh) = resized.dimensions();
@@ -184,9 +191,9 @@ fn render_sticker_png(
       }
    }
 
-   let mut out = Vec::new();
-   canvas
-      .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+   let mut out = Vec::with_capacity((canvas_w * canvas_h) as usize);
+   PngEncoder::new_with_quality(&mut Cursor::new(&mut out), CompressionType::Fast, PngFilterType::NoFilter)
+      .write_image(canvas.as_raw(), canvas_w, canvas_h, ExtendedColorType::Rgba8)
       .map_err(|e| format!("Ошибка кодирования PNG: {e}"))?;
    Ok(out)
 }
@@ -282,7 +289,7 @@ struct OwnSticker;
    settings: Options,
    grants: [http, discord_write, native],
    description: "1-click sticker button next to emoji: opens native Windows file picker, converts to 160x160 rounded sticker on transparent 320x160 PNG and uploads directly to Discord (no ImgBB, no API keys).",
-   version: "0.3.0",
+   version: "0.3.1",
    author: "local",
 )]
 impl Plugin for OwnSticker {
@@ -331,6 +338,8 @@ impl Plugin for OwnSticker {
          h._button = button;
          h._mounted = mounted;
       });
+      // Preload the native picker DLL once at startup so clicking the icon is instant.
+      let _ = ensure_native().await;
       Ok(())
    }
 
