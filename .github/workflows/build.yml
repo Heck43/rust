@@ -1,0 +1,46 @@
+name: Build OwnSticker WASM
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BINARYEN: version_133
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Reads rust-toolchain.toml
+      - run: rustup toolchain install
+
+      - name: Install wasm-opt
+        run: |
+          cd "$RUNNER_TEMP"
+          name="binaryen-$BINARYEN-x86_64-linux.tar.gz"
+          curl -fsSLO "https://github.com/WebAssembly/binaryen/releases/download/$BINARYEN/$name"
+          curl -fsSLO "https://github.com/WebAssembly/binaryen/releases/download/$BINARYEN/$name.sha256"
+          sha256sum -c "$name.sha256"
+          tar xzf "$name"
+          echo "$RUNNER_TEMP/binaryen-$BINARYEN/bin" >> "$GITHUB_PATH"
+
+      - name: Install plugin-pack
+        run: |
+          rev=$(grep -oP 'sunbird-sdk = \{ git = "[^"]+", rev = "\K[0-9a-f]+' Cargo.toml)
+          cd "$RUNNER_TEMP"
+          cargo install --locked --git https://github.com/sunbird-tools/sunbird --rev "$rev" plugin-pack
+
+      - name: Pack own-sticker.wasm
+        run: plugin-pack own-sticker --out dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: own-sticker-wasm
+          path: dist/own-sticker.wasm
+          if-no-files-found: error

@@ -1,0 +1,12 @@
+[package]
+name              = "own-sticker"
+version           = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = [ "cdylib" ]
+
+[dependencies]
+sunbird-sdk = { workspace = true }
+image       = { version = "0.25", default-features = false, features = [ "png", "jpeg", "webp", "gif" ] }

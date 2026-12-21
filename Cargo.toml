@@ -1,0 +1,17 @@
+[workspace]
+members  = [ "own-sticker" ]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+sunbird-sdk = { git = "https://github.com/sunbird-tools/sunbird", rev = "de415958b80111ed5f5f2e121dac14a74a66328b" }
+
+[profile.release]
+codegen-units = 1
+lto           = true
+opt-level     = "z"
+panic         = "abort"
+strip         = true
