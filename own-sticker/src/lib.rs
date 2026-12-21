@@ -277,7 +277,7 @@ impl Plugin for OwnSticker {
          "ownsticker",
          "Отправить своё фото как компактный стикер (WASM)",
          None,
-         CommandShape::Options(vec![option]),
+         &CommandShape::Options(vec![option]),
       )
       .map_err(|e| format!("Не удалось зарегистрировать /ownsticker: {e:?}"))?;
 
