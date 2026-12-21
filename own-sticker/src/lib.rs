@@ -3,6 +3,7 @@ use std::{
    io::Cursor,
 };
 
+use exports::sunbird::plugin::ui_handler::Event;
 use image::{
    ImageFormat,
    Rgba,
@@ -25,12 +26,26 @@ use sunbird::plugin::{
       Request as HttpRequest,
       fetch,
    },
-   json,
-   types::Place,
+   json::Value as JsonValue,
+   types::{
+      Icon,
+      Place,
+   },
+   ui::{
+      Button,
+      ButtonStyle,
+      Mounted,
+      Node,
+      insert_composer,
+      mount,
+   },
 };
 
 const STICKER_SIZE: u32 = 160;
 const MAX_INPUT_BYTES: usize = 20 * 1024 * 1024;
+
+const STICKER_PLUS_SVG: &str =
+   r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15.5 3H5a2 2 0 0 0-2 2v14c0 1.1.9 2 2 2h14a2 2 0 0 0 2-2V8.5L15.5 3Z"/><path d="M15 3v6h6"/><path d="M12 12v6"/><path d="M9 15h6"/></svg>"#;
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
@@ -45,19 +60,15 @@ struct Options {
    #[setting(
       key = "radius",
       title = "Corner radius (px)",
-      description = "Rounded corners for the 160x160 sticker (0 = square)",
-      default = 20.0,
-      min = 0.0,
-      max = 80.0
+      description = "Rounded corners for the 160x160 sticker (0 = square, max 80)",
+      default = 20.0
    )]
    radius:       f64,
    #[setting(
       key = "canvasWidth",
       title = "Transparent canvas width (px)",
-      description = "320 keeps the visible sticker ~160x160 in Discord Phoenix",
-      default = 320.0,
-      min = 160.0,
-      max = 640.0
+      description = "320 keeps the visible sticker ~160x160 in Discord Phoenix (160..640)",
+      default = 320.0
    )]
    canvas_width: f64,
    #[setting(
@@ -72,10 +83,23 @@ struct Options {
 #[derive(Clone, Copy, sunbird_sdk::Tag)]
 enum Hook {
    OwnSticker,
+   ComposerButton,
+}
+
+struct Handles {
+   _command: Option<Command>,
+   _button:  Option<Node>,
+   _mounted: Option<Mounted>,
 }
 
 thread_local! {
-   static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
+   static HANDLES: RefCell<Handles> = const {
+      RefCell::new(Handles {
+         _command: None,
+         _button:  None,
+         _mounted: None,
+      })
+   };
 }
 
 fn rounded_alpha(x: u32, y: u32, w: u32, h: u32, r: f32) -> f32 {
@@ -107,7 +131,12 @@ fn rounded_alpha(x: u32, y: u32, w: u32, h: u32, r: f32) -> f32 {
    (r - dist + 0.5).clamp(0.0, 1.0)
 }
 
-fn render_sticker_png(input: &[u8], radius: f32, canvas_width: u32, crop: bool) -> Result<Vec<u8>, String> {
+fn render_sticker_png(
+   input: &[u8],
+   radius: f32,
+   canvas_width: u32,
+   crop: bool,
+) -> Result<Vec<u8>, String> {
    if input.len() > MAX_INPUT_BYTES {
       return Err("Файл слишком большой (максимум 20 МБ).".to_owned());
    }
@@ -194,13 +223,14 @@ async fn upload_to_imgbb(api_key: &str, png: &[u8]) -> Result<String, String> {
    };
    let resp = fetch(req).await.map_err(|e| format!("Ошибка сети: {e:?}"))?;
    let text = String::from_utf8_lossy(&resp.body);
-   let parsed = json::parse(&text).map_err(|_| format!("Некорректный ответ ImgBB (HTTP {})", resp.status))?;
+   let parsed = JsonValue::parse(&text)
+      .ok_or_else(|| format!("Некорректный ответ ImgBB (HTTP {})", resp.status))?;
 
    if !(200..300).contains(&resp.status) {
       let msg = parsed
          .get("error")
          .and_then(|e| e.get("message").or(Some(e)))
-         .and_then(|m| m.string())
+         .and_then(|m| m.text())
          .unwrap_or_else(|| format!("HTTP {}", resp.status));
       return Err(format!("Ошибка ImgBB: {msg}"));
    }
@@ -208,7 +238,7 @@ async fn upload_to_imgbb(api_key: &str, png: &[u8]) -> Result<String, String> {
    let url = parsed
       .get("data")
       .and_then(|d| d.get("url"))
-      .and_then(|u| u.string())
+      .and_then(|u| u.text())
       .unwrap_or_default();
    if !url.starts_with("https://") {
       return Err("ImgBB не вернул ссылку на картинку.".to_owned());
@@ -223,7 +253,7 @@ struct OwnSticker;
    settings: Options,
    grants: [http],
    description: "Converts any photo into a compact 160x160 rounded sticker (transparent 320x160 PNG) purely inside WebAssembly and sends it via ImgBB.",
-   version: "0.1.0",
+   version: "0.1.1",
    author: "local",
 )]
 impl Plugin for OwnSticker {
@@ -250,8 +280,36 @@ impl Plugin for OwnSticker {
       )
       .map_err(|e| format!("Не удалось зарегистрировать /ownsticker: {e:?}"))?;
 
-      COMMAND.with_borrow_mut(|slot| *slot = Some(cmd));
+      // Add a compact sticker-plus icon right next to GIF / Sticker / Emoji buttons.
+      let (button, mounted) = match Node::create_button(
+         Hook::ComposerButton.into(),
+         &Button {
+            label:    "Отправить фото как стикер".to_owned(),
+            icon:     Some(Icon::Svg(STICKER_PLUS_SVG.to_owned())),
+            style:    ButtonStyle::Icon,
+            active:   false,
+            disabled: false,
+         },
+      ) {
+         Ok(btn) => match mount("composer-actions", &btn) {
+            Ok(m) => (Some(btn), Some(m)),
+            Err(_) => (None, None),
+         },
+         Err(_) => (None, None),
+      };
+
+      HANDLES.with_borrow_mut(|h| {
+         h._command = Some(cmd);
+         h._button = button;
+         h._mounted = mounted;
+      });
       Ok(())
+   }
+
+   async fn ui_event(tag: Hook, event: Event) {
+      if matches!(tag, Hook::ComposerButton) && matches!(event, Event::Press) {
+         let _ = insert_composer("/ownsticker ");
+      }
    }
 
    async fn invoked(_tag: Hook, invocation: Invocation, _place: Place) -> Outcome {
