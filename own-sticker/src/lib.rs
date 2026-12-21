@@ -271,15 +271,9 @@ async fn ensure_native() -> Result<u32, String> {
    Ok(id)
 }
 
-#[derive(sunbird_sdk::ToJson)]
-struct MessageBody {
-   content: String,
-}
-
 async fn send_url_to_channel(channel_id: u64, url: &str) -> Result<(), String> {
-   let body = sunbird_sdk::to_json(&MessageBody {
-      content: url.to_owned(),
-   });
+   let escaped = url.replace('\\', "\\\\").replace('"', "\\\"");
+   let body = format!("{{\"content\":\"{escaped}\"}}");
    let resp = discord_send(Write {
       method: WriteMethod::Post,
       path:   format!("/channels/{channel_id}/messages"),
