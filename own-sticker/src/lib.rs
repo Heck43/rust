@@ -40,9 +40,9 @@ use sunbird::plugin::{
    ui::{
       Button,
       ButtonStyle,
+      Component,
       Mounted,
       Node,
-      Component,
       insert_composer,
       mount,
       toast,
@@ -57,14 +57,6 @@ const STICKER_PLUS_SVG: &str =
 
 #[derive(sunbird_sdk::Settings)]
 struct Options {
-   #[setting(
-      key = "imgbbKey",
-      title = "ImgBB API key",
-      description = "Free API key from https://api.imgbb.com/",
-      default = "",
-      secret
-   )]
-   imgbb_key:    String,
    #[setting(
       key = "radius",
       title = "Corner radius (px)",
@@ -110,6 +102,10 @@ thread_local! {
          lib:      None,
       })
    };
+}
+
+fn json_escape(s: &str) -> String {
+   s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn rounded_alpha(x: u32, y: u32, w: u32, h: u32, r: f32) -> f32 {
@@ -195,67 +191,6 @@ fn render_sticker_png(
    Ok(out)
 }
 
-fn build_multipart(api_key: &str, png: &[u8]) -> (String, Vec<u8>) {
-   let boundary = "----OwnStickerWasmBoundary7e3a91c2";
-   let mut body = Vec::with_capacity(png.len() + 512);
-
-   body.extend_from_slice(
-      format!(
-         "--{boundary}\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\n{api_key}\r\n"
-      )
-      .as_bytes(),
-   );
-   body.extend_from_slice(
-      format!(
-         "--{boundary}\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nsticker\r\n"
-      )
-      .as_bytes(),
-   );
-   body.extend_from_slice(
-      format!(
-         "--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"sticker.png\"\r\nContent-Type: image/png\r\n\r\n"
-      )
-      .as_bytes(),
-   );
-   body.extend_from_slice(png);
-   body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-
-   (format!("multipart/form-data; boundary={boundary}"), body)
-}
-
-async fn upload_to_imgbb(api_key: &str, png: &[u8]) -> Result<String, String> {
-   let (content_type, body) = build_multipart(api_key, png);
-   let req = HttpRequest {
-      method:  Method::Post,
-      url:     "https://api.imgbb.com/1/upload".to_owned(),
-      headers: vec![("Content-Type".to_owned(), content_type)],
-      body:    Some(body),
-   };
-   let resp = fetch(req).await.map_err(|e| format!("Ошибка сети: {e:?}"))?;
-   let text = String::from_utf8_lossy(&resp.body);
-   let parsed = JsonValue::parse(&text)
-      .ok_or_else(|| format!("Некорректный ответ ImgBB (HTTP {})", resp.status))?;
-
-   if !(200..300).contains(&resp.status) {
-      let msg = parsed
-         .get("error")
-         .and_then(|e| e.get("message").or(Some(e)))
-         .and_then(|m| m.text())
-         .unwrap_or_else(|| format!("HTTP {}", resp.status));
-      return Err(format!("Ошибка ImgBB: {msg}"));
-   }
-
-   let url = parsed
-      .get("data")
-      .and_then(|d| d.get("url"))
-      .and_then(|u| u.text())
-      .unwrap_or_default();
-   if !url.starts_with("https://") {
-      return Err("ImgBB не вернул ссылку на картинку.".to_owned());
-   }
-   Ok(url)
-}
-
 async fn ensure_native() -> Result<u32, String> {
    if let Some(id) = HANDLES.with_borrow(|h| h.lib) {
       return Ok(id);
@@ -271,18 +206,71 @@ async fn ensure_native() -> Result<u32, String> {
    Ok(id)
 }
 
-async fn send_url_to_channel(channel_id: u64, url: &str) -> Result<(), String> {
-   let escaped = url.replace('\\', "\\\\").replace('"', "\\\"");
-   let body = format!("{{\"content\":\"{escaped}\"}}");
-   let resp = discord_send(Write {
+/// Direct 3-step Discord attachment upload (no ImgBB, no API keys, no third-party hosts).
+async fn upload_and_send_discord(channel_id: u64, png: Vec<u8>) -> Result<(), String> {
+   let file_size = png.len();
+   let filename = "sticker.png";
+
+   // Step 1: Request a signed upload slot from Discord.
+   let req_body = format!(
+      "{{\"files\":[{{\"filename\":\"{filename}\",\"file_size\":{file_size},\"id\":\"1\"}}]}}"
+   );
+   let slot_resp = discord_send(Write {
       method: WriteMethod::Post,
-      path:   format!("/channels/{channel_id}/messages"),
-      body:   Some(body),
+      path:   format!("/channels/{channel_id}/attachments"),
+      body:   Some(req_body),
    })
    .await
-   .map_err(|e| format!("Ошибка отправки: {e:?}"))?;
-   if !(200..300).contains(&resp.status) {
-      return Err(format!("Discord HTTP {}", resp.status));
+   .map_err(|e| format!("Ошибка запроса слота загрузки: {e:?}"))?;
+
+   if !(200..300).contains(&slot_resp.status) {
+      return Err(format!("Discord attachments HTTP {}", slot_resp.status));
+   }
+
+   let parsed = JsonValue::parse(&slot_resp.body)
+      .ok_or_else(|| "Некорректный JSON от Discord (/attachments)".to_owned())?;
+   let first = parsed
+      .get("attachments")
+      .and_then(|arr| arr.items().into_iter().next())
+      .ok_or_else(|| "Discord не вернул upload_url".to_owned())?;
+   let upload_url = first
+      .get("upload_url")
+      .and_then(|v| v.text())
+      .ok_or_else(|| "Отсутствует upload_url".to_owned())?;
+   let uploaded_filename = first
+      .get("upload_filename")
+      .and_then(|v| v.text())
+      .ok_or_else(|| "Отсутствует upload_filename".to_owned())?;
+
+   // Step 2: PUT the raw PNG bytes directly to Discord's upload URL.
+   let put_resp = fetch(HttpRequest {
+      method:  Method::Put,
+      url:     upload_url,
+      headers: vec![("Content-Type".to_owned(), "image/png".to_owned())],
+      body:    Some(png),
+   })
+   .await
+   .map_err(|e| format!("Ошибка загрузки PNG в Discord: {e:?}"))?;
+
+   if !(200..300).contains(&put_resp.status) {
+      return Err(format!("Upload PUT HTTP {}", put_resp.status));
+   }
+
+   // Step 3: Post the message referencing `uploaded_filename`.
+   let msg_body = format!(
+      "{{\"content\":\"\",\"attachments\":[{{\"id\":\"0\",\"filename\":\"{filename}\",\"uploaded_filename\":\"{}\"}}]}}",
+      json_escape(&uploaded_filename)
+   );
+   let send_resp = discord_send(Write {
+      method: WriteMethod::Post,
+      path:   format!("/channels/{channel_id}/messages"),
+      body:   Some(msg_body),
+   })
+   .await
+   .map_err(|e| format!("Ошибка отправки сообщения: {e:?}"))?;
+
+   if !(200..300).contains(&send_resp.status) {
+      return Err(format!("Discord messages HTTP {}", send_resp.status));
    }
    Ok(())
 }
@@ -293,8 +281,8 @@ struct OwnSticker;
    tags: Hook,
    settings: Options,
    grants: [http, discord_write, native],
-   description: "1-click sticker button next to emoji: opens native Windows file picker, converts to 160x160 rounded sticker on transparent 320x160 PNG, uploads to ImgBB and sends directly into chat.",
-   version: "0.2.0",
+   description: "1-click sticker button next to emoji: opens native Windows file picker, converts to 160x160 rounded sticker on transparent 320x160 PNG and uploads directly to Discord (no ImgBB, no API keys).",
+   version: "0.3.0",
    author: "local",
 )]
 impl Plugin for OwnSticker {
@@ -315,7 +303,7 @@ impl Plugin for OwnSticker {
       let cmd = declare_command(
          Hook::OwnSticker.into(),
          "ownsticker",
-         "Отправить своё фото как компактный стикер (WASM)",
+         "Отправить своё фото как компактный стикер (напрямую в Discord)",
          None,
          &CommandShape::Options(vec![option]),
       )
@@ -351,22 +339,14 @@ impl Plugin for OwnSticker {
          return;
       }
 
-      let options = Options::load();
-      let api_key = options.imgbb_key.trim().to_owned();
-      if api_key.is_empty() {
-         toast("Укажи ImgBB API key в Настройки → Sunbird → OwnSticker");
-         return;
-      }
       let Some(channel_id) = place.channel else {
          toast("Не удалось определить текущий канал");
          return;
       };
 
-      // Try native 1-click Windows file picker (no /ownsticker, no Enter).
       let lib = match ensure_native().await {
          Ok(id) => id,
          Err(_) => {
-            // Fallback to inserting /ownsticker if native grant wasn't accepted yet.
             let _ = insert_composer("/ownsticker ");
             return;
          },
@@ -381,6 +361,7 @@ impl Plugin for OwnSticker {
          },
       };
 
+      let options = Options::load();
       let radius = options.radius.clamp(0.0, 80.0) as f32;
       let canvas_width = options.canvas_width.round().clamp(160.0, 640.0) as u32;
 
@@ -392,24 +373,15 @@ impl Plugin for OwnSticker {
          },
       };
 
-      match upload_to_imgbb(&api_key, &png).await {
-         Ok(url) => {
-            if let Err(err) = send_url_to_channel(channel_id, &url).await {
-               toast(&err);
-            }
-         },
-         Err(err) => toast(&err),
+      if let Err(err) = upload_and_send_discord(channel_id, png).await {
+         toast(&err);
       }
    }
 
-   async fn invoked(_tag: Hook, invocation: Invocation, _place: Place) -> Outcome {
-      let options = Options::load();
-      let api_key = options.imgbb_key.trim().to_owned();
-      if api_key.is_empty() {
-         return Outcome::Reply(
-            "Укажи ImgBB API key в Настройки → Sunbird → OwnSticker.".to_owned(),
-         );
-      }
+   async fn invoked(_tag: Hook, invocation: Invocation, place: Place) -> Outcome {
+      let Some(channel_id) = place.channel else {
+         return Outcome::Reply("Не удалось определить текущий канал.".to_owned());
+      };
 
       let Some(file) = invocation.arguments.into_iter().find_map(|arg| match arg.value {
          OptionValue::Attachment(file) => Some(file),
@@ -418,6 +390,7 @@ impl Plugin for OwnSticker {
          return Outcome::Reply("Не удалось получить файл. Выбери картинку.".to_owned());
       };
 
+      let options = Options::load();
       let radius = options.radius.clamp(0.0, 80.0) as f32;
       let canvas_width = options.canvas_width.round().clamp(160.0, 640.0) as u32;
 
@@ -426,8 +399,8 @@ impl Plugin for OwnSticker {
          Err(err) => return Outcome::Reply(err),
       };
 
-      match upload_to_imgbb(&api_key, &png).await {
-         Ok(url) => Outcome::Send(url),
+      match upload_and_send_discord(channel_id, png).await {
+         Ok(()) => Outcome::None,
          Err(err) => Outcome::Reply(err),
       }
    }

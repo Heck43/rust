@@ -10,7 +10,7 @@ permissions:
 
 env:
   BINARYEN: version_133
-  RELEASE_TAG: v0.2.0
+  RELEASE_TAG: v0.3.0
 
 jobs:
   native-windows:
