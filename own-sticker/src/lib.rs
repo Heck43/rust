@@ -21,12 +21,18 @@ use sunbird::plugin::{
       Outcome,
       declare_command,
    },
+   discord_write::{
+      Write,
+      WriteMethod,
+      send as discord_send,
+   },
    http::{
       Method,
       Request as HttpRequest,
       fetch,
    },
    json::Value as JsonValue,
+   native,
    types::{
       Icon,
       Place,
@@ -34,11 +40,12 @@ use sunbird::plugin::{
    ui::{
       Button,
       ButtonStyle,
-      Component,
       Mounted,
       Node,
+      Component,
       insert_composer,
       mount,
+      toast,
    },
 };
 
@@ -91,6 +98,7 @@ struct Handles {
    _command: Option<Command>,
    _button:  Option<Node>,
    _mounted: Option<Mounted>,
+   lib:      Option<u32>,
 }
 
 thread_local! {
@@ -99,6 +107,7 @@ thread_local! {
          _command: None,
          _button:  None,
          _mounted: None,
+         lib:      None,
       })
    };
 }
@@ -247,14 +256,51 @@ async fn upload_to_imgbb(api_key: &str, png: &[u8]) -> Result<String, String> {
    Ok(url)
 }
 
+async fn ensure_native() -> Result<u32, String> {
+   if let Some(id) = HANDLES.with_borrow(|h| h.lib) {
+      return Ok(id);
+   }
+   let (Some(url), Some(sha256)) = (
+      option_env!("OWN_STICKER_NATIVE_WINDOWS_X86_64_URL"),
+      option_env!("OWN_STICKER_NATIVE_WINDOWS_X86_64_SHA256"),
+   ) else {
+      return Err("no native library in this build".to_owned());
+   };
+   let id = native::load(url.to_owned(), sha256.to_owned()).await?;
+   HANDLES.with_borrow_mut(|h| h.lib = Some(id));
+   Ok(id)
+}
+
+#[derive(sunbird_sdk::ToJson)]
+struct MessageBody {
+   content: String,
+}
+
+async fn send_url_to_channel(channel_id: u64, url: &str) -> Result<(), String> {
+   let body = sunbird_sdk::to_json(&MessageBody {
+      content: url.to_owned(),
+   });
+   let resp = discord_send(Write {
+      method: WriteMethod::Post,
+      path:   format!("/channels/{channel_id}/messages"),
+      body:   Some(body),
+   })
+   .await
+   .map_err(|e| format!("Ошибка отправки: {e:?}"))?;
+   if !(200..300).contains(&resp.status) {
+      return Err(format!("Discord HTTP {}", resp.status));
+   }
+   Ok(())
+}
+
 struct OwnSticker;
 
 #[sunbird_sdk::plugin(
    tags: Hook,
    settings: Options,
-   grants: [http],
-   description: "Converts any photo into a compact 160x160 rounded sticker (transparent 320x160 PNG) purely inside WebAssembly and sends it via ImgBB.",
-   version: "0.1.1",
+   grants: [http, discord_write, native],
+   description: "1-click sticker button next to emoji: opens native Windows file picker, converts to 160x160 rounded sticker on transparent 320x160 PNG, uploads to ImgBB and sends directly into chat.",
+   version: "0.2.0",
    author: "local",
 )]
 impl Plugin for OwnSticker {
@@ -281,7 +327,6 @@ impl Plugin for OwnSticker {
       )
       .map_err(|e| format!("Не удалось зарегистрировать /ownsticker: {e:?}"))?;
 
-      // Add a compact sticker-plus icon right next to GIF / Sticker / Emoji buttons.
       let (button, mounted) = match Node::create(
          Hook::ComposerButton.into(),
          &Component::Button(Button {
@@ -307,9 +352,59 @@ impl Plugin for OwnSticker {
       Ok(())
    }
 
-   async fn ui_event(tag: Hook, event: Event, _place: Place) {
-      if matches!(tag, Hook::ComposerButton) && matches!(event, Event::Press) {
-         let _ = insert_composer("/ownsticker ");
+   async fn ui_event(tag: Hook, event: Event, place: Place) {
+      if !matches!(tag, Hook::ComposerButton) || !matches!(event, Event::Press) {
+         return;
+      }
+
+      let options = Options::load();
+      let api_key = options.imgbb_key.trim().to_owned();
+      if api_key.is_empty() {
+         toast("Укажи ImgBB API key в Настройки → Sunbird → OwnSticker");
+         return;
+      }
+      let Some(channel_id) = place.channel else {
+         toast("Не удалось определить текущий канал");
+         return;
+      };
+
+      // Try native 1-click Windows file picker (no /ownsticker, no Enter).
+      let lib = match ensure_native().await {
+         Ok(id) => id,
+         Err(_) => {
+            // Fallback to inserting /ownsticker if native grant wasn't accepted yet.
+            let _ = insert_composer("/ownsticker ");
+            return;
+         },
+      };
+
+      let bytes = match native::call(lib, "pick_file", &[]) {
+         Ok(Some(data)) if !data.is_empty() => data,
+         Ok(_) => return, // cancelled
+         Err(err) => {
+            toast(&format!("OwnSticker: {err}"));
+            return;
+         },
+      };
+
+      let radius = options.radius.clamp(0.0, 80.0) as f32;
+      let canvas_width = options.canvas_width.round().clamp(160.0, 640.0) as u32;
+
+      let png = match render_sticker_png(&bytes, radius, canvas_width, options.crop) {
+         Ok(out) => out,
+         Err(err) => {
+            toast(&err);
+            return;
+         },
+      };
+
+      match upload_to_imgbb(&api_key, &png).await {
+         Ok(url) => {
+            if let Err(err) = send_url_to_channel(channel_id, &url).await {
+               toast(&err);
+            }
+         },
+         Err(err) => toast(&err),
       }
    }
 

@@ -6,16 +6,43 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   BINARYEN: version_133
+  RELEASE_TAG: v0.2.0
 
 jobs:
+  native-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+      - name: Build own-sticker-windows-x86_64.dll
+        run: |
+          set -euo pipefail
+          cd own-sticker/native
+          RUSTFLAGS="-C target-feature=+crt-static" cargo +stable build --release --target x86_64-pc-windows-msvc
+          mkdir -p "$RUNNER_TEMP/native"
+          cp target/x86_64-pc-windows-msvc/release/own_sticker_native.dll "$RUNNER_TEMP/native/own-sticker-windows-x86_64.dll"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: own-sticker-native-windows
+          path: ${{ runner.temp }}/native/own-sticker-windows-x86_64.dll
+          if-no-files-found: error
+
   build:
+    needs: [ native-windows ]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: own-sticker-native-windows
+          path: native-dist
 
       # Reads rust-toolchain.toml
       - run: rustup toolchain install
@@ -37,7 +64,27 @@ jobs:
           cargo install --locked --git https://github.com/sunbird-tools/sunbird --rev "$rev" plugin-pack
 
       - name: Pack own-sticker.wasm
-        run: plugin-pack own-sticker --out dist
+        run: |
+          set -euo pipefail
+          sha=$(sha256sum native-dist/own-sticker-windows-x86_64.dll | cut -d' ' -f1)
+          export OWN_STICKER_NATIVE_WINDOWS_X86_64_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/own-sticker-windows-x86_64.dll"
+          export OWN_STICKER_NATIVE_WINDOWS_X86_64_SHA256="$sha"
+          echo "Native URL: $OWN_STICKER_NATIVE_WINDOWS_X86_64_URL"
+          echo "Native SHA256: $sha"
+          plugin-pack own-sticker --out dist
+          cp native-dist/own-sticker-windows-x86_64.dll dist/own-sticker-windows-x86_64.dll
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release delete "$RELEASE_TAG" --yes || true
+          gh release create "$RELEASE_TAG" \
+            dist/own-sticker.wasm \
+            dist/own-sticker-windows-x86_64.dll \
+            --title "OwnSticker $RELEASE_TAG" \
+            --notes "1-click sticker picker for Discord Phoenix (Sunbird WASM + minimal Win32 OpenFileDialog DLL)."
 
       - uses: actions/upload-artifact@v4
         with:
