@@ -34,6 +34,7 @@ use sunbird::plugin::{
    ui::{
       Button,
       ButtonStyle,
+      Component,
       Mounted,
       Node,
       insert_composer,
@@ -281,15 +282,15 @@ impl Plugin for OwnSticker {
       .map_err(|e| format!("Не удалось зарегистрировать /ownsticker: {e:?}"))?;
 
       // Add a compact sticker-plus icon right next to GIF / Sticker / Emoji buttons.
-      let (button, mounted) = match Node::create_button(
+      let (button, mounted) = match Node::create(
          Hook::ComposerButton.into(),
-         &Button {
+         &Component::Button(Button {
             label:    "Отправить фото как стикер".to_owned(),
             icon:     Some(Icon::Svg(STICKER_PLUS_SVG.to_owned())),
             style:    ButtonStyle::Icon,
             active:   false,
             disabled: false,
-         },
+         }),
       ) {
          Ok(btn) => match mount("composer-actions", &btn) {
             Ok(m) => (Some(btn), Some(m)),
@@ -306,7 +307,7 @@ impl Plugin for OwnSticker {
       Ok(())
    }
 
-   async fn ui_event(tag: Hook, event: Event) {
+   async fn ui_event(tag: Hook, event: Event, _place: Place) {
       if matches!(tag, Hook::ComposerButton) && matches!(event, Event::Press) {
          let _ = insert_composer("/ownsticker ");
       }
